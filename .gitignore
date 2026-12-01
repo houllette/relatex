@@ -31,3 +31,6 @@ erl_crash.dump
 /priv/static/assets/
 /priv/static/cache_manifest.json
 .claude/settings.local.json
+relatex-*.tar
+/priv/plts/
+/priv/relatex_nif.so

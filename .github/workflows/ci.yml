@@ -2,7 +2,6 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 permissions:
@@ -54,21 +53,6 @@ jobs:
     runs-on: ubuntu-latest
     needs: detect
     if: needs.detect.outputs.has_project == 'true'
-
-    # Remove this block (and DATABASE_URL below) if the project doesn't use
-    # Ecto + Postgres. Defaults match what `mix phx.new` generates for test.
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
 
     steps:
       - uses: actions/checkout@v7
@@ -124,6 +108,9 @@ jobs:
 
       - name: Run tests
         run: mix test --warnings-as-errors
+
+      - name: Exercise documented embedding example
+        run: mix run docs/api/elixir/examples/observations.exs
 
       # Multi-node tests are tagged :distributed and excluded from `mix test`
       # because spawning peer nodes is slow. Run them here so they can't rot.
