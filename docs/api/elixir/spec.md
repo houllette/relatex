@@ -34,7 +34,7 @@ Engine errors expose `code`, `gql_status`, `stage`, `retryable`, and `message`. 
 
 ## Transactions
 
-`Relatex.transaction(db, [{cypher, params}, ...])` runs the ordered batch on one connection. Concurrent callers wait until completion. Success returns `{:ok, [result, ...], bookmark_or_nil}`. A write bookmark is an engine-issued string. A transaction that commits no writes can return nil. A failed statement rolls back the batch and returns its error. If rollback itself fails, the owner stops and closes the connection.
+`Relatex.transaction(db, [{cypher, params}, ...])` runs the ordered batch on one connection. Concurrent callers wait until completion. Success returns `{:ok, [result, ...], bookmark_or_nil}`. A write bookmark is an engine-issued string. A transaction that commits no writes can return nil. A failed statement rolls back the batch and returns its error. A failed commit returns its original engine error. The owner rolls back a pending transaction or confirms that the connection can start and roll back a fresh transaction. Once recovery succeeds, callers can use the same owner again. If recovery fails, the owner stops and closes the connection.
 
 ## Build compatibility
 

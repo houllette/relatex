@@ -281,4 +281,29 @@ defmodule RelatexTest do
     assert Enum.sort(Enum.map(replies, &elem(&1, 0))) == Enum.to_list(1..12)
     assert length(Enum.uniq_by(replies, &elem(&1, 1))) == 12
   end
+
+  @tag :tmp_dir
+  test "a capacity refusal at commit preserves the owner and earlier data", %{tmp_dir: tmp} do
+    # Relate reads the native process environment at open. Give this one VM
+    # a small budget without changing the configuration of other tests.
+    check = """
+    [path] = System.argv()
+    {:ok, db} = Relatex.start_link(database: path)
+    {:ok, _} = Relatex.query(db, "CREATE (:Kept)")
+    {:error, %Relatex.Error{code: "Neo.ClientError.General.TransactionOutOfMemoryError"}} =
+      Relatex.transaction(db, [{"UNWIND range(1, 1000) AS i CREATE (:Refused {value: i})", %{}}])
+    {:ok, %{rows: [[1]]}} = Relatex.query(db, "MATCH (n:Kept) RETURN count(n)")
+    {:ok, %{rows: [[0]]}} = Relatex.query(db, "MATCH (n:Refused) RETURN count(n)")
+    {:ok, [_], "relate:" <> _} = Relatex.transaction(db, [{"CREATE (:Later)", %{}}])
+    :ok = Relatex.stop(db)
+    """
+
+    {output, status} =
+      System.cmd("elixir", ["-pa", Application.app_dir(:relatex, "ebin"), "-e", check, tmp],
+        env: [{"RELATE_LOGICAL_GRAPH_SIZE_LIMIT", "131072"}],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+  end
 end

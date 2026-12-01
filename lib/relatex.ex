@@ -140,20 +140,35 @@ defmodule Relatex do
   defp finish_batch(handle, {:ok, results}) do
     case Native.commit_tx(handle) do
       {:ok, bookmark} -> {:reply, {:ok, results, bookmark}, handle}
-      {:error, detail} -> abort_batch(handle, Error.from_native(detail))
+      {:error, detail} -> abort_batch(handle, Error.from_native(detail), :commit)
     end
   end
 
-  defp finish_batch(handle, {:error, error}), do: abort_batch(handle, error)
+  defp finish_batch(handle, {:error, error}), do: abort_batch(handle, error, :statement)
 
-  defp abort_batch(handle, error) do
-    case Native.rollback_tx(handle) do
+  defp abort_batch(handle, error, phase) do
+    case recover_connection(handle, phase) do
       :ok ->
         {:reply, {:error, error}, handle}
 
       {:error, detail} ->
         # Release a connection whose transaction state cannot be confirmed.
         {:stop, {:rollback_failed, Error.from_native(detail)}, {:error, error}, handle}
+    end
+  end
+
+  defp recover_connection(handle, :statement), do: Native.rollback_tx(handle)
+
+  defp recover_connection(handle, :commit) do
+    # A commit can fail before it consumes the transaction or during the
+    # subsequent flush. The C ABI exposes both through the same error channel.
+    case Native.rollback_tx(handle) do
+      :ok ->
+        :ok
+
+      {:error, _detail} ->
+        # A successful empty transaction confirms this connection is idle.
+        with :ok <- Native.begin_tx(handle), do: Native.rollback_tx(handle)
     end
   end
 end
