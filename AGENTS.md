@@ -1,17 +1,8 @@
 # Agent Guidelines
 
-## About this repo
-
-This repo starts life as an Elixir project *template*: infrastructure only, no
-mix project. If there is no `mix.exs` yet, the project hasn't been bootstrapped —
-see README.md for the bootstrap steps, and don't try to run mix tasks.
-Once bootstrapped, delete this paragraph and fill in the "Project overview"
-section below.
-
 ## Project overview
 
-<!-- After bootstrap: one paragraph on what this app does, plus anything
-     non-obvious about its architecture (umbrella? Phoenix? OTP apps?). -->
+Relatex embeds Relate in Elixir applications through the published C ABI v2. An OTP owner holds a database and serializes calls on its connection. Agent hosts can store observations and tool calls in a durable local graph and retrieve evidence in a fresh session. Native handles and borrowed memory stay inside the NIF.
 
 ## Commands
 
@@ -33,7 +24,9 @@ means a green PR.
 | Type check (slow; runs in CI, not in `precommit`) | `mix dialyzer` |
 | Dependency vulnerabilities | `mix deps.audit` |
 | Retired packages | `mix hex.audit` |
-| Phoenix security scan | `mix sobelow --exit --skip` |
+| Local development MCP server | `mix tidewave` |
+| Durable store example | `mix run docs/api/elixir/examples/observations.exs` |
+| Live Lemieux sessions with Ollama | `elixir examples/lemieux_memory.exs` |
 | Refresh AGENTS.md usage rules | `mix usage_rules.sync --yes` |
 | Check those rules are current | `mix usage_rules.sync --check` |
 | Search dependency docs | `mix usage_rules.search_docs "term" -p package` |
@@ -77,33 +70,31 @@ alias in `mix.exs` is the authoritative list for this project.
   referencing a struct at compile time across a context boundary.
 - **Don't edit generated or vendored files** (`deps/`, `_build/`,
   `priv/static/assets/`, migration files that have already shipped).
-- **If this repo has both `.github/workflows/` and `.forgejo/workflows/`,
-  they are not copies.** The Forgejo one installs the BEAM by hand, references
-  actions by full URL, and reaches services by container name — every
-  difference is deliberate and documented in README.md. When you change one
-  pipeline, decide consciously whether the other needs the same change; don't
-  mirror it mechanically. Note that `actionlint` cannot check the Forgejo file,
-  so verify edits there by hand.
 
-## Framework and library guidelines
+## Binding conventions
 
-Generators — notably `mix phx.new` — ship their own `AGENTS.md`. On bootstrap
-its guidance is merged into *this* file rather than left as a competing second
-file: framework-specific rules go in a section below the conventions above,
-and the machine-generated block goes at the bottom.
+Use the pinned release header and typed value walker. Convert result-owned data into BEAM terms before destroying each result. Keep native cleanup off ordinary schedulers. Treat public examples as tests and update the spec alongside public API changes. The hosted CI provider is GitHub Actions.
 
-Anything between the `<!-- usage-rules-start -->` and `<!-- usage-rules-end -->`
-markers at the end of this file is **generated from the installed
-dependencies** by `mix usage_rules.sync`. Never hand-edit inside those markers:
-the next sync overwrites it, and CI fails when the block is out of date. Put
-your own guidance above the markers instead. After changing dependencies, run
-`mix usage_rules.sync --yes` and commit the result.
-
-That task prompts for confirmation, so it hangs if you run it bare in a
-non-interactive shell. Always pass `--yes` (write the changes) or `--check`
-(exit non-zero if stale, without writing).
+Dependency guidance at the end of this file is generated. After a dependency change, run `MIX_ENV=test mix usage_rules.sync --yes` and verify it with `MIX_ENV=test mix usage_rules.sync --check`. Keep project-specific guidance above the generated section.
 
 ## Versions
 
 Erlang/Elixir versions are pinned in `.tool-versions` (used by asdf/mise
 locally and by `erlef/setup-beam` in CI). Bump versions there, nowhere else.
+
+<!-- usage-rules-start -->
+<!-- usage_rules-start -->
+## usage_rules usage
+_A config-driven dev tool for Elixir projects to manage AGENTS.md files and agent skills from dependencies_
+
+[usage_rules usage rules](deps/usage_rules/usage-rules.md)
+<!-- usage_rules-end -->
+<!-- usage_rules:elixir-start -->
+## usage_rules:elixir usage
+[usage_rules:elixir usage rules](deps/usage_rules/usage-rules/elixir.md)
+<!-- usage_rules:elixir-end -->
+<!-- usage_rules:otp-start -->
+## usage_rules:otp usage
+[usage_rules:otp usage rules](deps/usage_rules/usage-rules/otp.md)
+<!-- usage_rules:otp-end -->
+<!-- usage-rules-end -->

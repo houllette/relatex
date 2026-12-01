@@ -1,0 +1,150 @@
+#include "handles.h"
+
+Term rx_bytes(ErlNifEnv *env, const char *ptr, size_t size) {
+    Term out;
+    unsigned char *dest = enif_make_new_binary(env, size, &out);
+    if (size) {
+        if (!dest) return enif_raise_exception(env, atom(env, "enomem"));
+        memcpy(dest, ptr, size);
+    }
+    return out;
+}
+
+Term rx_text(ErlNifEnv *env, const char *ptr) {
+    return rx_bytes(env, ptr, strlen(ptr));
+}
+
+Term rx_binding_error(ErlNifEnv *env, const char *message) {
+    return tagged(env, "error", tagged(env, "binding", rx_text(env, message)));
+}
+
+Term rx_abi_error(ErlNifEnv *env, char **error) {
+    if (!*error) return rx_binding_error(env, "C ABI call failed without an error description");
+    Term out = tagged(env, "error", rx_text(env, *error));
+    relate_free_string(*error);
+    *error = NULL;
+    return out;
+}
+
+char *rx_copy_cstring(ErlNifEnv *env, Term term, size_t maximum) {
+    ErlNifBinary b;
+    if (!enif_inspect_binary(env, term, &b) || b.size > maximum || b.size == SIZE_MAX ||
+        (b.size && memchr(b.data, 0, b.size))) return NULL;
+    char *s = enif_alloc(b.size + 1);
+    if (!s) return NULL;
+    if (b.size) memcpy(s, b.data, b.size);
+    s[b.size] = '\0';
+    return s;
+}
+
+static Term open_db(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    ErlNifUInt64 timeout;
+    if (!enif_get_uint64(env, argv[1], &timeout))
+        return rx_binding_error(env, "statement timeout must be an unsigned 64-bit integer");
+    char *uri = rx_copy_cstring(env, argv[0], SIZE_MAX);
+    if (!uri) return rx_binding_error(env, "database URI must be a binary without NUL");
+    rx_retire_orphan(env, uri);
+    Handle *handle = rx_new_handle(env, uri);
+    if (!handle) {
+        enif_free(uri);
+        return rx_binding_error(env, "could not allocate database handle");
+    }
+    char *error = NULL;
+    Store *store = handle->store;
+    Term reply;
+    enif_mutex_lock(store->lock);
+    if (!rx_monitor_handle(env, handle)) {
+        reply = rx_binding_error(env, "could not monitor database owner");
+        rx_close_store(store);
+    } else if (relate_database_open(uri, &store->db, &error) != RELATE_OK ||
+        relate_connect_namespace(store->db, NULL, &store->conn, &error) != RELATE_OK ||
+        relate_conn_set_statement_timeout(store->conn, timeout, &error) != RELATE_OK) {
+        reply = rx_abi_error(env, &error);
+        rx_close_store(store);
+    } else {
+        reply = tagged(env, "ok", enif_make_resource(env, handle));
+    }
+    enif_mutex_unlock(store->lock);
+    enif_release_resource(handle);
+    return reply;
+}
+
+static Term query(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    char *cypher = rx_copy_cstring(env, argv[1], SIZE_MAX);
+    char *error = NULL;
+    relate_params params = relate_params_new();
+    relate_query_result result = NULL;
+    Term reply;
+    if (!cypher) reply = rx_binding_error(env, "Cypher statement must be a binary without NUL");
+    else if (!params) reply = rx_binding_error(env, "could not allocate parameters");
+    else if (!rx_bind_params(&ctx, params, argv[2])) reply = ctx.error;
+    else if (relate_query_params(store->conn, cypher, params, &result, &error) != RELATE_OK)
+        reply = rx_abi_error(env, &error);
+    else reply = rx_read_result(&ctx, result);
+    relate_destroy_result(result);
+    relate_params_free(params);
+    if (cypher) enif_free(cypher);
+    enif_mutex_unlock(store->lock);
+    return reply;
+}
+
+static Term close_db(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    relate_status status = rx_close_store(store);
+    enif_mutex_unlock(store->lock);
+    return status == RELATE_OK ? atom(env, "ok") : rx_binding_error(env, "failed to close Relate database");
+}
+
+static Term transaction_call(ErlNifEnv *env, Term term,
+                             relate_status (*operation)(relate_connection, char **)) {
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, term);
+    if (!store) return ctx.error;
+    char *error = NULL;
+    relate_status status = operation(store->conn, &error);
+    enif_mutex_unlock(store->lock);
+    return status == RELATE_OK ? atom(env, "ok") : rx_abi_error(env, &error);
+}
+
+static Term begin_tx(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    return transaction_call(env, argv[0], relate_conn_begin);
+}
+
+static Term rollback_tx(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    return transaction_call(env, argv[0], relate_conn_rollback);
+}
+
+static Term commit_tx(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    char *bookmark = NULL, *error = NULL;
+    relate_status status = relate_conn_commit(store->conn, &bookmark, &error);
+    enif_mutex_unlock(store->lock);
+    if (status != RELATE_OK) return rx_abi_error(env, &error);
+    Term reply = tagged(env, "ok", bookmark ? rx_text(env, bookmark) : atom(env, "nil"));
+    relate_free_string(bookmark);
+    return reply;
+}
+
+static ErlNifFunc functions[] = {
+    {"open", 2, open_db, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"close", 1, close_db, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"query", 3, query, ERL_NIF_DIRTY_JOB_CPU_BOUND},
+    {"begin_tx", 1, begin_tx, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"commit_tx", 1, commit_tx, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"rollback_tx", 1, rollback_tx, ERL_NIF_DIRTY_JOB_IO_BOUND},
+};
+
+ERL_NIF_INIT(Elixir.Relatex.Native, functions, rx_load_handles, NULL, NULL, rx_unload_handles)
