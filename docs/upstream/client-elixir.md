@@ -2,7 +2,7 @@
 
 ## Install
 
-Add the Relatex Git dependency from the README and run `mix deps.get`. Mix compiles a NIF against the pinned Relate C archive. To exercise the current engine checkout, stage its static library and header under `RELATEX_FFI_DIR`.
+Add `{:relatex, "~> 0.2.0"}` to your Mix dependencies and run `mix deps.get`. Mix compiles a NIF against the pinned Relate C archive. To exercise the current engine checkout, stage its static library and header under `RELATEX_FFI_DIR`.
 
 ## Minimal usage
 

@@ -4,10 +4,10 @@ Relatex embeds the Relate property graph engine in an Elixir application. Put a 
 
 ## Install
 
-Add this Git dependency to your application's `mix.exs` and run `mix deps.get`. Commit the resulting `mix.lock` to keep your application on the revision you tested.
+Add Relatex to your application's `mix.exs` and run `mix deps.get`. Commit the resulting `mix.lock` to keep the version you tested.
 
 ```elixir
-{:relatex, github: "houllette/relatex"}
+{:relatex, "~> 0.2.0"}
 ```
 
 Use Elixir 1.20 with OTP headers, a C compiler, make, curl, tar and a SHA-256 utility. The first compile downloads the matching Relate v1.5.0 archive, verifies its pinned digest and statically links the engine into the application’s NIF. The build selects macOS or glibc Linux on arm64 or x86_64. Subsequent starts work offline. For an offline build, point `RELATEX_FFI_DIR` at an unpacked release containing `include/relate.h` and `librelate_ffi.a`. The Relate release and its notices are linked below. [Release assets](https://github.com/relatedb/relate/releases/tag/v1.5.0) · [Engine license](https://github.com/relatedb/relate/blob/v1.5.0/LICENSE) · [Third-party notices](https://github.com/relatedb/relate/blob/v1.5.0/THIRDPARTY-NOTICES.md)
@@ -42,6 +42,21 @@ Route readers and writers to the same supervised owner. Set `max_in_flight` to t
 ```
 
 At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once submitted, a write can commit even if the caller exits. Separate durable stores can make progress independently. A competing live owner opening the same durable store receives Relate's storage lock error.
+
+### Upgrading from 0.1.x
+
+Update the Mix requirement to `~> 0.2.0` and run `mix deps.update relatex`.
+Existing calls to `query/3` and `transaction/2` retain their result shapes.
+Admission stays unbounded until an owner starts with a finite `:max_in_flight`.
+Only the explicit `Relatex.Overloaded` response guarantees that admission
+refused the operation. If a caller loses contact with the owner after submitting
+a write, verify its outcome before replaying it.
+
+Deploy the native client with a BEAM node restart. Drain application traffic
+and stop durable owners before restarting the node, then reopen the same
+store paths. Both `":memory:"` and an empty database path open an ephemeral
+store. Check environment-supplied paths before opening a durable graph.
+In-place NIF hot upgrades are unsupported.
 
 ## Run the examples
 

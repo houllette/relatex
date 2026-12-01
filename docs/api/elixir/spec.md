@@ -6,7 +6,7 @@
 
 | Option | Meaning |
 | --- | --- |
-| `:database` | UTF-8 store URI, default `":memory:"`. A directory or a local `.rl` file persists data. |
+| `:database` | UTF-8 store URI, default `":memory:"`. The engine also treats an empty string as an in-memory store. A nonempty directory path or a local `.rl` file persists data. |
 | `:statement_timeout` | Per-statement engine budget in milliseconds, default 5000. Zero clears the deadline. Time waiting for another caller is outside the budget. |
 | `:max_in_flight` | Positive integer or `:infinity` (default). Counts outstanding queries and transaction batches per owner. A transaction uses one slot regardless of batch size. |
 | `:name` | Optional GenServer registration name, accepted anywhere a server reference can be passed. |

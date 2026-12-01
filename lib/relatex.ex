@@ -30,6 +30,7 @@ defmodule Relatex do
   Options:
 
     * `:database` — a local directory, `.rl` file or `":memory:"` (default).
+      An empty string also opens an in-memory store.
     * `:statement_timeout` — per-statement engine deadline in milliseconds,
       default 5,000. Set to zero to clear the deadline. Time spent waiting in
       the owner's mailbox is outside this deadline.
