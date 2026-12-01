@@ -33,6 +33,16 @@ RETURN o.note AS note
 
 For a durable supervised store, add `{Relatex, database: "./agent-graph", name: MyApp.Graph}` to your application's children. Each owner serializes calls on one native connection. Statement deadlines apply in the engine. The default is five seconds. Query results are materialized, so bound large answers in Cypher. [API contract](docs/api/elixir/spec.md) · [Embedding guide](docs/api/elixir/description.md)
 
+### Sharing a busy store
+
+Route readers and writers to the same supervised owner. Set `max_in_flight` to the number of outstanding queries and batches your application will accept on that store. A value of `1` admits one operation at a time. Larger values allow submitted work to queue on the same connection. The default is `:infinity`.
+
+```elixir
+{Relatex, database: "./agent-graph", name: MyApp.Graph, max_in_flight: 16}
+```
+
+At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once submitted, a write can commit even if the caller exits. Separate durable stores can make progress independently. A competing live owner opening the same durable store receives Relate's storage lock error.
+
 ## Run the examples
 
 From this checkout, run `mix run docs/api/elixir/examples/observations.exs` to write a tool observation in a transaction, close the store and read its evidence after reopening it.
