@@ -10,7 +10,7 @@ defmodule Relatex.Admission do
 
     # The public owner opens the resource so its death triggers native cleanup
     # even if the executor is still unwinding a dirty NIF call.
-    case Native.open(opts[:database], opts[:statement_timeout]) do
+    case Native.open(opts) do
       {:ok, handle} -> start_executor(handle, opts[:max_in_flight])
       {:error, detail} -> {:error, Error.from_native(detail)}
     end
@@ -24,6 +24,7 @@ defmodule Relatex.Admission do
            executor: executor,
            limit: limit,
            reservations: %{},
+           rejected: 0,
            requests: :gen_server.reqids_new(),
            closing: false
          }}
@@ -37,6 +38,11 @@ defmodule Relatex.Admission do
   @impl true
   def handle_call(_request, _from, %{closing: true} = state) do
     {:reply, {:error, Error.from_native({:binding, "Relatex owner is closing"})}, state}
+  end
+
+  def handle_call(:admission_stats, _from, state) do
+    stats = %{max_in_flight: state.limit, in_flight: in_flight(state), rejected: state.rejected}
+    {:reply, {:ok, stats}, state}
   end
 
   def handle_call(:admit, {caller, _}, state) do
@@ -68,6 +74,9 @@ defmodule Relatex.Admission do
   def handle_call({:transaction, _} = operation, from, state),
     do: legacy_submit(operation, from, state)
 
+  def handle_call({:control, _, _} = operation, from, state),
+    do: legacy_submit(operation, from, state)
+
   def handle_call(:stop, from, state) do
     requests = :gen_server.send_request(state.executor, :stop, {:stop, from}, state.requests)
     {:noreply, %{state | requests: requests, closing: true}}
@@ -78,9 +87,10 @@ defmodule Relatex.Admission do
     if available?(state), do: submit(operation, from, state), else: overloaded(state)
   end
 
-  defp available?(state) do
-    map_size(state.reservations) + :gen_server.reqids_size(state.requests) < state.limit
-  end
+  defp available?(state), do: in_flight(state) < state.limit
+
+  defp in_flight(state),
+    do: map_size(state.reservations) + :gen_server.reqids_size(state.requests)
 
   defp overloaded(state) do
     error = %Error{
@@ -90,7 +100,7 @@ defmodule Relatex.Admission do
       message: "Relatex owner reached its max_in_flight limit"
     }
 
-    {:reply, {:error, error}, state}
+    {:reply, {:error, error}, %{state | rejected: state.rejected + 1}}
   end
 
   defp submit(operation, from, state) do

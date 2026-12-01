@@ -20,6 +20,8 @@ defmodule Relatex do
   @type statement :: {String.t(), params()}
   @type option ::
           {:database, String.t()}
+          | {:read_only, boolean()}
+          | {:namespace, String.t() | nil}
           | {:statement_timeout, non_neg_integer()}
           | {:max_in_flight, pos_integer() | :infinity}
           | {:name, GenServer.name()}
@@ -31,12 +33,19 @@ defmodule Relatex do
 
     * `:database` — a local directory, `.rl` file or `":memory:"` (default).
       An empty string also opens an in-memory store.
+    * `:read_only` — open a frozen snapshot and let Relate reject writes.
+      Defaults to `false`. A directory snapshot can open beside a writer.
+      Reopen the reader to see later commits. A `.rl` reader shares its file
+      with other readers and requires the writer to close first.
+    * `:namespace` — initial session namespace. Defaults to `nil`, which
+      connects to the engine default (`"neo4j"`).
     * `:statement_timeout` — per-statement engine deadline in milliseconds,
       default 5,000. Set to zero to clear the deadline. Time spent waiting in
       the owner's mailbox is outside this deadline.
-    * `:max_in_flight` — maximum number of outstanding queries and transaction
-      batches, including the one running. A positive integer enables admission
-      control. The default is `:infinity`. A full owner immediately returns a
+    * `:max_in_flight` — maximum number of outstanding queries, transaction
+      batches, checkpoints and setters, including the operation running.
+      A positive integer enables admission control. The default is `:infinity`.
+      A full owner immediately returns a
       retryable `"Relatex.Overloaded"` error before accepting the operation.
     * `:name` — an optional GenServer registration name.
 
@@ -50,7 +59,9 @@ defmodule Relatex do
     opts =
       Keyword.validate!(opts, [
         :name,
+        :namespace,
         database: ":memory:",
+        read_only: false,
         statement_timeout: 5_000,
         max_in_flight: :infinity
       ])
@@ -70,7 +81,12 @@ defmodule Relatex do
 
   Parameters support nil, booleans, signed 64-bit integers, floats, UTF-8
   binaries, lists and string-keyed maps. Unknown atoms and overflowing integers
-  return an error. Use Cypher constructors for graph and temporal parameters.
+  return an error. Temporal, duration, point and vector values accept the
+  tagged tuples returned in `Relatex.Result`. When a zone name is present,
+  Relate resolves the wall time in that zone. To distinguish the two occurrences
+  of a daylight-saving overlap, bind explicit-offset, region-qualified text to
+  `datetime($text)`. Bind an entity's identifier
+  and match it in Cypher when referring to an existing node or relationship.
   An error with stage `"decode"` can follow a committed write. To require
   successful result conversion before committing, use `transaction/2`.
   """
@@ -92,6 +108,64 @@ defmodule Relatex do
           {:ok, [Result.t()], String.t() | nil} | {:error, Error.t()}
   def transaction(db, statements) do
     call(db, {:transaction, statements})
+  end
+
+  @doc """
+  Asks Relate to checkpoint the owner's database. Returns after the engine finishes.
+  The checkpoint uses one admission slot. A read-only owner returns an engine error.
+  """
+  @spec checkpoint(db :: GenServer.server()) :: :ok | {:error, Error.t()}
+  def checkpoint(db), do: control(db, :checkpoint, [])
+
+  @doc """
+  Changes the default namespace for subsequent statements from every caller of this owner.
+
+  A statement can still select a different namespace with `USE`. The owner applies
+  the change between operations, so a transaction keeps its namespace through commit.
+  Restarting the owner restores its startup namespace.
+  """
+  @spec set_namespace(db :: GenServer.server(), namespace :: String.t()) ::
+          :ok | {:error, Error.t()}
+  def set_namespace(db, namespace), do: control(db, :set_namespace, [namespace])
+
+  @doc """
+  Sets the engine deadline, in milliseconds, for subsequent statements from every
+  caller of this owner. Zero clears it. A running statement or transaction
+  finishes before the change takes effect. Restart restores the startup value.
+  """
+  @spec set_statement_timeout(db :: GenServer.server(), timeout_ms :: non_neg_integer()) ::
+          :ok | {:error, Error.t()}
+  def set_statement_timeout(db, timeout_ms), do: control(db, :set_statement_timeout, [timeout_ms])
+
+  defp control(db, function, args) do
+    Relatex.Control.call(db, function, args, &call(&1, {:control, function, args}))
+  end
+
+  @typedoc "Admission counters for the current owner process."
+  @type admission_stats :: %{
+          max_in_flight: pos_integer() | :infinity,
+          in_flight: non_neg_integer() | :untracked,
+          rejected: non_neg_integer()
+        }
+
+  @doc """
+  Reads the owner's admission counters without consuming a slot.
+
+  A finite owner counts reservations and submitted operations until the executor
+  replies. `rejected` counts attempts refused because the limit was reached
+  since this owner started. A bounded owner can answer while its executor is
+  busy. An unbounded owner answers in mailbox order and returns `:untracked` for
+  `in_flight` and zero refusals.
+  """
+  @spec admission_stats(db :: GenServer.server()) ::
+          {:ok, admission_stats()} | {:error, Error.t()}
+  def admission_stats(db) do
+    Relatex.Control.call(
+      db,
+      :admission_stats,
+      [],
+      &GenServer.call(&1, :admission_stats, :infinity)
+    )
   end
 
   @doc "Closes the connection and database and stops the owner process."
@@ -138,9 +212,19 @@ defmodule Relatex do
       other ->
         # Keep the published query/transaction envelope across BEAM nodes.
         # A peer can run another Relatex version during a rolling upgrade.
-        GenServer.call(other || db, operation, :infinity)
+        reply = GenServer.call(other || db, operation, :infinity)
+        normalize_remote_reply(reply)
     end
   end
+
+  defp normalize_remote_reply({:ok, %Result{} = result}), do: {:ok, upgrade_result(result)}
+
+  defp normalize_remote_reply({:ok, results, bookmark}) when is_list(results),
+    do: {:ok, Enum.map(results, &upgrade_result/1), bookmark}
+
+  defp normalize_remote_reply(reply), do: reply
+
+  defp upgrade_result(result), do: struct(Result, Map.from_struct(result))
 
   defp admit(db, operation) do
     case GenServer.call(db, :admit, :infinity) do
@@ -165,17 +249,35 @@ defmodule Relatex do
   def init(opts) do
     Process.flag(:trap_exit, true)
 
-    case Native.open(opts[:database], opts[:statement_timeout]) do
+    case Native.open(opts) do
       {:ok, handle} -> {:ok, handle}
       {:error, detail} -> {:error, Error.from_native(detail)}
     end
   end
 
   @impl true
+  def handle_call(:admission_stats, _from, handle) do
+    {:reply, {:ok, %{max_in_flight: :infinity, in_flight: :untracked, rejected: 0}}, handle}
+  end
+
   def handle_call(:admit, _from, handle), do: {:reply, {:ok, self()}, handle}
 
   def handle_call({:query, cypher, params}, _from, handle),
     do: {:reply, run_query(handle, cypher, params), handle}
+
+  def handle_call({:control, function, args}, _from, handle) do
+    result =
+      case {function, args} do
+        {:checkpoint, []} -> Native.checkpoint(handle)
+        {:set_namespace, [name]} -> Native.set_namespace(handle, name)
+        {:set_statement_timeout, [ms]} -> Native.set_statement_timeout(handle, ms)
+      end
+
+    case result do
+      :ok -> {:reply, :ok, handle}
+      {:error, detail} -> {:reply, {:error, Error.from_native(detail)}, handle}
+    end
+  end
 
   def handle_call({:transaction, statements}, _from, handle) do
     case Native.begin_tx(handle) do
@@ -200,8 +302,8 @@ defmodule Relatex do
 
   defp run_query(handle, cypher, params) when is_binary(cypher) and is_non_struct_map(params) do
     case Native.query(handle, cypher, params) do
-      {:ok, columns, rows, namespace, query_type} ->
-        {:ok, %Result{columns: columns, rows: rows, namespace: namespace, query_type: query_type}}
+      {:ok, fields} ->
+        Result.from_native(fields)
 
       {:error, detail} ->
         {:error, Error.from_native(detail)}

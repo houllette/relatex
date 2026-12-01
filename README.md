@@ -7,7 +7,7 @@ Relatex embeds the Relate property graph engine in an Elixir application. Put a 
 Add Relatex to your application's `mix.exs` and run `mix deps.get`. Commit the resulting `mix.lock` to keep the version you tested.
 
 ```elixir
-{:relatex, "~> 0.2.0"}
+{:relatex, "~> 0.3.0"}
 ```
 
 Use Elixir 1.20 with OTP headers, a C compiler, make, curl, tar and a SHA-256 utility. The first compile downloads the matching Relate v1.5.0 archive, verifies its pinned digest and statically links the engine into the application’s NIF. The build selects macOS or glibc Linux on arm64 or x86_64. Subsequent starts work offline. For an offline build, point `RELATEX_FFI_DIR` at an unpacked release containing `include/relate.h` and `librelate_ffi.a`. The Relate release and its notices are linked below. [Release assets](https://github.com/relatedb/relate/releases/tag/v1.5.0) · [Engine license](https://github.com/relatedb/relate/blob/v1.5.0/LICENSE) · [Third-party notices](https://github.com/relatedb/relate/blob/v1.5.0/THIRDPARTY-NOTICES.md)
@@ -35,18 +35,31 @@ For a durable supervised store, add `{Relatex, database: "./agent-graph", name: 
 
 ### Sharing a busy store
 
-Route readers and writers to the same supervised owner. Set `max_in_flight` to the number of outstanding queries and batches your application will accept on that store. A value of `1` admits one operation at a time. Larger values allow submitted work to queue on the same connection. The default is `:infinity`.
+Route readers and writers to the same supervised owner. Set `max_in_flight` to the number of outstanding queries, batches, checkpoints and configuration changes your application will accept on that store. A value of `1` admits one operation at a time. Larger values allow submitted work to queue on the same connection. The default is `:infinity`.
 
 ```elixir
 {Relatex, database: "./agent-graph", name: MyApp.Graph, max_in_flight: 16}
 ```
 
-At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once submitted, a write can commit even if the caller exits. Separate durable stores can make progress independently. A competing live owner opening the same durable store receives Relate's storage lock error.
+At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once submitted, a write can commit even if the caller exits. Separate durable stores can make progress independently. A second writer opening the same durable store receives Relate's storage lock error.
 
-### Upgrading from 0.1.x
+Use `Relatex.admission_stats(MyApp.Graph)` to inspect occupied slots and the number of requests the owner has refused. Query summaries include mutation counts, auto-commit write bookmarks, engine timings, and structured plans for EXPLAIN and PROFILE.
 
-Update the Mix requirement to `~> 0.2.0` and run `mix deps.update relatex`.
-Existing calls to `query/3` and `transaction/2` retain their result shapes.
+### Reading a live directory
+
+```elixir
+:ok = Relatex.checkpoint(MyApp.Graph)
+{:ok, reader} = Relatex.start_link(database: "./agent-graph", read_only: true)
+{:ok, %{rows: rows}} = Relatex.query(reader, "MATCH (o:Observation) RETURN o.note LIMIT 20")
+:ok = Relatex.stop(reader)
+```
+
+The reader includes committed WAL records as of open, even between checkpoints. The writer can continue committing while the reader works. Reopen the reader for a newer snapshot. A single-file `.rl` store requires its writer to close before readers can open.
+
+### Upgrading from 0.1.x or 0.2.x
+
+Update the Mix requirement to `~> 0.3.0` and run `mix deps.update relatex`.
+Existing calls to `query/3` and `transaction/2` retain their success and error tuples. New fields on `Relatex.Result` are `nil` when an older remote owner serves the query. New controls against an older remote owner return a binding error.
 Admission stays unbounded until an owner starts with a finite `:max_in_flight`.
 Only the explicit `Relatex.Overloaded` response guarantees that admission
 refused the operation. If a caller loses contact with the owner after submitting
@@ -60,7 +73,7 @@ In-place NIF hot upgrades are unsupported.
 
 ## Run the examples
 
-From this checkout, run `mix run docs/api/elixir/examples/observations.exs` to write a tool observation in a transaction, close the store and read its evidence after reopening it.
+From this checkout, run `mix run docs/api/elixir/examples/observations.exs` to write a tool observation in a transaction, checkpoint the store and read its evidence from a read-only snapshot.
 
 For a live agent test, start Ollama with a tool-capable model and run the example.
 
@@ -69,7 +82,7 @@ ollama pull qwen3.8:27b
 elixir examples/lemieux_memory.exs
 ```
 
-The script installs Lemieux for this example. The first agent reads a generated specimen. The script stores the actual tool call and output in Relate, releases the first transcript and removes the fixture. A fresh agent receives a lookup tool and the previous session ID. The script verifies both the recalled value and its provenance after reopening the graph. Set `RELATEX_OLLAMA_MODEL` to use another installed tool-capable model. [Lemieux example](https://github.com/houllette/relatex/blob/main/examples/lemieux_memory.exs)
+The script installs Lemieux for this example. The first agent reads a generated specimen. The script stores the actual tool call and output in Relate, releases the first transcript and removes the fixture. A fresh agent receives a lookup tool and the previous session ID. The script verifies both the recalled value and its provenance using a read-only graph owner. Set `RELATEX_OLLAMA_MODEL` to use another installed tool-capable model. [Lemieux example](https://github.com/houllette/relatex/blob/main/examples/lemieux_memory.exs)
 
 ## Develop
 

@@ -2,7 +2,7 @@
 
 ## Install
 
-Add `{:relatex, "~> 0.2.0"}` to your Mix dependencies and run `mix deps.get`. Mix compiles a NIF against the pinned Relate C archive. To exercise the current engine checkout, stage its static library and header under `RELATEX_FFI_DIR`.
+Add `{:relatex, "~> 0.3.0"}` to your Mix dependencies and run `mix deps.get`. Mix compiles a NIF against the pinned Relate C archive. To exercise the current engine checkout, stage its static library and header under `RELATEX_FFI_DIR`.
 
 ## Minimal usage
 
@@ -14,7 +14,7 @@ Add `{:relatex, "~> 0.2.0"}` to your Mix dependencies and run `mix deps.get`. Mi
 
 ## Gotchas
 
-Use a directory for durable agent memory. One owner serializes statements on one connection. Set `:max_in_flight` on the owner to bound admitted queries and batches. A `"Relatex.Overloaded"` admission error is safe to retry because execution never began. Use `transaction/2` for an atomic batch, and the engine's `:statement_timeout` to bound query execution. Match `{:error, error}` and inspect `error.code` or `error.retryable`. A decode error after a successful auto-commit statement can accompany a durable write. User-supplied property names and parameter keys are binaries.
+Use a directory for durable agent memory. One owner serializes statements on one connection. Set `:max_in_flight` on the owner to bound admitted operations. A `"Relatex.Overloaded"` admission error is safe to retry because execution never began. Use `transaction/2` for an atomic batch, and the engine's `:statement_timeout` to bound query execution. Match `{:error, error}` and inspect `error.code` or `error.retryable`. A decode error after a successful auto-commit statement can accompany a durable write. A directory owner with `read_only: true` can open alongside a live writer. Reopen to advance its snapshot. `checkpoint/1` waits for the engine checkpoint and `admission_stats/1` reports occupied slots and cumulative refusals. Namespace and timeout changes apply to the owner's whole connection. Statement results include mutation counters, execution timings, plans, notifications, and auto-commit bookmarks. Temporal, duration, point and vector cells accept tagged parameters. Relate re-resolves named-zone wall times. For an exact daylight-saving overlap, bind explicit-offset and region text to `datetime($text)`. User-supplied property names and parameter keys are binaries.
 
 ## Contract
 

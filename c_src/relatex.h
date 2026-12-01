@@ -29,6 +29,7 @@ Term rx_text(ErlNifEnv *env, const char *ptr);
 Term rx_binding_error(ErlNifEnv *env, const char *message);
 Term rx_abi_error(ErlNifEnv *env, char **error);
 char *rx_copy_cstring(ErlNifEnv *env, Term term, size_t maximum);
+int rx_integer_vector_dtype(const char *dtype);
 int rx_bind_params(Conversion *ctx, relate_params root, Term map);
 Term rx_read_result(Conversion *ctx, relate_query_result result);
 
