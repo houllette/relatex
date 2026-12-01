@@ -4,10 +4,10 @@ Relatex embeds the Relate property graph engine in an Elixir application. Put a 
 
 ## Install
 
-Add this source dependency to your application's `mix.exs` and run `mix deps.get`.
+Add this Git dependency to your application's `mix.exs` and run `mix deps.get`. Commit the resulting `mix.lock` to keep your application on the revision you tested.
 
 ```elixir
-{:relatex, git: "https://github.com/houllette/relatex.git", branch: "feat/embedded-relate"}
+{:relatex, github: "houllette/relatex"}
 ```
 
 Use Elixir 1.20 with OTP headers, a C compiler, make, curl, tar and a SHA-256 utility. The first compile downloads the matching Relate v1.5.0 archive, verifies its pinned digest and statically links the engine into the application’s NIF. The build selects macOS or glibc Linux on arm64 or x86_64. Subsequent starts work offline. For an offline build, point `RELATEX_FFI_DIR` at an unpacked release containing `include/relate.h` and `librelate_ffi.a`. The Relate release and its notices are linked below. [Release assets](https://github.com/relatedb/relate/releases/tag/v1.5.0) · [Engine license](https://github.com/relatedb/relate/blob/v1.5.0/LICENSE) · [Third-party notices](https://github.com/relatedb/relate/blob/v1.5.0/THIRDPARTY-NOTICES.md)
@@ -44,7 +44,7 @@ ollama pull qwen3.8:27b
 elixir examples/lemieux_memory.exs
 ```
 
-The script installs Lemieux for this example. The first agent reads a generated specimen. The script stores the actual tool call and output in Relate, releases the first transcript and removes the fixture. A fresh agent receives a lookup tool and the previous session ID. The script verifies both the recalled value and its provenance after reopening the graph. Set `RELATEX_OLLAMA_MODEL` to use another installed tool-capable model. [Lemieux example](examples/lemieux_memory.exs)
+The script installs Lemieux for this example. The first agent reads a generated specimen. The script stores the actual tool call and output in Relate, releases the first transcript and removes the fixture. A fresh agent receives a lookup tool and the previous session ID. The script verifies both the recalled value and its provenance after reopening the graph. Set `RELATEX_OLLAMA_MODEL` to use another installed tool-capable model. [Lemieux example](https://github.com/houllette/relatex/blob/main/examples/lemieux_memory.exs)
 
 ## Develop
 
