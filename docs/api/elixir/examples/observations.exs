@@ -34,7 +34,7 @@ defmodule Relatex.Examples.Observations do
   end
 
   defp with_store(path, fun) do
-    {:ok, db} = Relatex.start_link(database: path)
+    {:ok, db} = Relatex.start_link(database: path, max_in_flight: 8)
 
     try do
       fun.(db)

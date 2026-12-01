@@ -14,13 +14,14 @@ defmodule Relatex do
   """
   use GenServer, restart: :transient
 
-  alias Relatex.{Error, Native, Result}
+  alias Relatex.{Admission, Error, Native, Result}
 
   @type params :: %{optional(String.t()) => term()}
   @type statement :: {String.t(), params()}
   @type option ::
           {:database, String.t()}
           | {:statement_timeout, non_neg_integer()}
+          | {:max_in_flight, pos_integer() | :infinity}
           | {:name, GenServer.name()}
 
   @doc """
@@ -29,9 +30,14 @@ defmodule Relatex do
   Options:
 
     * `:database` — a local directory, `.rl` file or `":memory:"` (default).
+      An empty string also opens an in-memory store.
     * `:statement_timeout` — per-statement engine deadline in milliseconds,
       default 5,000. Set to zero to clear the deadline. Time spent waiting in
       the owner's mailbox is outside this deadline.
+    * `:max_in_flight` — maximum number of outstanding queries and transaction
+      batches, including the one running. A positive integer enables admission
+      control. The default is `:infinity`. A full owner immediately returns a
+      retryable `"Relatex.Overloaded"` error before accepting the operation.
     * `:name` — an optional GenServer registration name.
 
   Place `{Relatex, database: "./agent-graph", name: MyGraph}` in a supervision tree.
@@ -41,8 +47,22 @@ defmodule Relatex do
   """
   @spec start_link(opts :: [option()]) :: GenServer.on_start()
   def start_link(opts \\ []) do
-    opts = Keyword.validate!(opts, [:name, database: ":memory:", statement_timeout: 5_000])
-    GenServer.start_link(__MODULE__, opts, Keyword.take(opts, [:name]))
+    opts =
+      Keyword.validate!(opts, [
+        :name,
+        database: ":memory:",
+        statement_timeout: 5_000,
+        max_in_flight: :infinity
+      ])
+
+    module =
+      case opts[:max_in_flight] do
+        :infinity -> __MODULE__
+        n when is_integer(n) and n > 0 -> Admission
+        _ -> raise ArgumentError, "expected max_in_flight to be a positive integer or :infinity"
+      end
+
+    GenServer.start_link(module, opts, Keyword.take(opts, [:name]))
   end
 
   @doc """
@@ -57,7 +77,7 @@ defmodule Relatex do
   @spec query(db :: GenServer.server(), cypher :: String.t(), params :: params()) ::
           {:ok, Result.t()} | {:error, Error.t()}
   def query(db, cypher, params \\ %{}) do
-    GenServer.call(db, {:query, cypher, params}, :infinity)
+    call(db, {:query, cypher, params})
   end
 
   @doc """
@@ -71,14 +91,77 @@ defmodule Relatex do
   @spec transaction(db :: GenServer.server(), statements :: [statement()]) ::
           {:ok, [Result.t()], String.t() | nil} | {:error, Error.t()}
   def transaction(db, statements) do
-    GenServer.call(db, {:transaction, statements}, :infinity)
+    call(db, {:transaction, statements})
   end
 
   @doc "Closes the connection and database and stops the owner process."
   @spec stop(db :: GenServer.server()) :: :ok | {:error, Error.t()}
-  def stop(db), do: GenServer.call(db, :stop, :infinity)
+  def stop(db) do
+    case GenServer.whereis(db) do
+      nil -> GenServer.call(db, :stop, :infinity)
+      owner -> stop_owner(owner)
+    end
+  end
+
+  defp stop_owner(owner) do
+    monitor = Process.monitor(owner)
+
+    try do
+      with :ok <- GenServer.call(owner, :stop, :infinity) do
+        # A bounded owner may still be terminating after the executor closes.
+        # Wait until its registered name can be reused by the next owner.
+        receive do
+          {:DOWN, ^monitor, :process, _, _} -> :ok
+        end
+      end
+    after
+      Process.demonitor(monitor, [:flush])
+    end
+  end
+
+  # Keep the operation in the caller until the owner admits it. Pin the second
+  # call to that pid even when the public name is re-registered during restart.
+  @unbounded_owner {__MODULE__, :unbounded_owner}
+  defp call(db, operation) do
+    owner = GenServer.whereis(db)
+
+    # One hint per caller. Names are resolved before using it, since a new
+    # process under the same name may have a different admission policy.
+    case owner do
+      pid when is_pid(pid) and node(pid) == node() ->
+        if Process.get(@unbounded_owner) == pid do
+          GenServer.call(pid, operation, :infinity)
+        else
+          admit(pid, operation)
+        end
+
+      other ->
+        # Keep the published query/transaction envelope across BEAM nodes.
+        # A peer can run another Relatex version during a rolling upgrade.
+        GenServer.call(other || db, operation, :infinity)
+    end
+  end
+
+  defp admit(db, operation) do
+    case GenServer.call(db, :admit, :infinity) do
+      {:ok, owner} ->
+        Process.put(@unbounded_owner, owner)
+        GenServer.call(owner, operation, :infinity)
+
+      {:ok, owner, ticket} ->
+        GenServer.call(owner, {:submit, ticket, operation}, :infinity)
+
+      {:error, error} ->
+        {:error, error}
+    end
+  end
 
   @impl true
+  def init({:executor, handle}) do
+    Process.flag(:trap_exit, true)
+    {:ok, handle}
+  end
+
   def init(opts) do
     Process.flag(:trap_exit, true)
 
@@ -89,6 +172,8 @@ defmodule Relatex do
   end
 
   @impl true
+  def handle_call(:admit, _from, handle), do: {:reply, {:ok, self()}, handle}
+
   def handle_call({:query, cypher, params}, _from, handle),
     do: {:reply, run_query(handle, cypher, params), handle}
 

@@ -6,7 +6,7 @@ defmodule Relatex.MixProject do
   def project do
     [
       app: :relatex,
-      version: "0.1.0",
+      version: "0.2.0",
       elixir: "~> 1.20",
       description: "Embedded Relate graph databases for Elixir/OTP applications",
       source_url: @source,
