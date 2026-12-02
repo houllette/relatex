@@ -13,6 +13,10 @@ defmodule Relatex.Control do
         ) :: result | {:error, Error.t()}
         when result: var
   def call(db, function, args, dispatch) do
+    Relatex.Transaction.guard_owner(db, &route(&1, function, args, dispatch))
+  end
+
+  defp route(db, function, args, dispatch) do
     case GenServer.whereis(db) do
       pid when is_pid(pid) and node(pid) != node() ->
         remote_call(pid, node(pid), function, length(args) + 1, dispatch)

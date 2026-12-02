@@ -35,15 +35,38 @@ For a durable supervised store, add `{Relatex, database: "./agent-graph", name: 
 
 ### Sharing a busy store
 
-Route readers and writers to the same supervised owner. Set `max_in_flight` to the number of outstanding queries, batches, checkpoints and configuration changes your application will accept on that store. A value of `1` admits one operation at a time. Larger values allow submitted work to queue on the same connection. The default is `:infinity`.
+Route readers and writers to the same supervised owner. Set `max_in_flight` to the number of outstanding queries, transactions, checkpoints and configuration changes your application will accept on that connection. A value of `1` admits one operation at a time. Larger values allow submitted work to queue on the same connection. The default is `:infinity`.
 
 ```elixir
 {Relatex, database: "./agent-graph", name: MyApp.Graph, max_in_flight: 16}
 ```
 
-At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once submitted, a write can commit even if the caller exits. Separate durable stores can make progress independently. A second writer opening the same durable store receives Relate's storage lock error.
+At capacity, `query/3` and `transaction/2` return `{:error, %Relatex.Error{code: "Relatex.Overloaded", stage: "admission", retryable: true}}` before execution. The application can shed that work or retry with backoff and a deadline. Once an auto-commit write, a batch, or a final commit has been submitted, it can finish even if the caller exits. Separate durable stores can make progress independently. A second writer opening the same durable store receives Relate's storage lock error.
 
 Use `Relatex.admission_stats(MyApp.Graph)` to inspect occupied slots and the number of requests the owner has refused. Query summaries include mutation counts, auto-commit write bookmarks, engine timings, and structured plans for EXPLAIN and PROFILE.
+
+### Independent sessions and interactive transactions
+
+`Relatex.connect/2` opens another live connection to the same database, including an in-memory graph. Each session has its own namespace, statement timeout and admission limit. Use the default connection for simple calls and open a session when a worker needs its own settings or transaction.
+
+```elixir
+{:ok, session} = Relatex.connect(MyApp.Graph, max_in_flight: 2)
+
+result =
+  Relatex.transaction(session, fn tx ->
+    {:ok, %{rows: rows}} =
+      Relatex.query(tx, "MATCH (t:ToolCall {id: $id}) RETURN t.name", %{"id" => "read-1"})
+
+    case rows do
+      [[name]] -> name
+      [] -> Relatex.rollback(tx, :unknown_tool_call)
+    end
+  end)
+
+:ok = Relatex.stop(session)
+```
+
+This returns `{:ok, name, nil}` on a successful read or `{:error, :unknown_tool_call}` on explicit rollback. A committed write returns a bookmark. The callback runs in the calling process and has exclusive use of its connection. Other sessions can continue working. Relate can reject one of two conflicting commits with a retryable error. The application decides whether it can safely repeat the whole callback.
 
 ### Reading a live directory
 
@@ -73,7 +96,7 @@ In-place NIF hot upgrades are unsupported.
 
 ## Run the examples
 
-From this checkout, run `mix run docs/api/elixir/examples/observations.exs` to write a tool observation in a transaction, checkpoint the store and read its evidence from a read-only snapshot.
+From this checkout, run `mix run docs/api/elixir/examples/observations.exs` to write a tool observation, review it through an independent session, roll back a duplicate review, and read the committed evidence from a snapshot.
 
 For a live agent test, start Ollama with a tool-capable model and run the example.
 

@@ -2,32 +2,31 @@ defmodule Relatex.Admission do
   @moduledoc false
   use GenServer
 
-  alias Relatex.{Error, Native}
+  alias Relatex.{Error, Native, Sessions}
 
   @impl true
-  def init(opts) do
+  def init({source, opts}) do
     Process.flag(:trap_exit, true)
 
     # The public owner opens the resource so its death triggers native cleanup
     # even if the executor is still unwinding a dirty NIF call.
-    case Native.open(opts) do
-      {:ok, handle} -> start_executor(handle, opts[:max_in_flight])
-      {:error, detail} -> {:error, Error.from_native(detail)}
+    with {:ok, state} <- Sessions.open(source, opts) do
+      start_executor(state, opts[:max_in_flight])
     end
   end
 
-  defp start_executor(handle, limit) do
+  defp start_executor(%{handle: handle} = state, limit) do
     case GenServer.start_link(Relatex, {:executor, handle}) do
       {:ok, executor} ->
         {:ok,
-         %{
+         Map.merge(state, %{
            executor: executor,
            limit: limit,
            reservations: %{},
            rejected: 0,
            requests: :gen_server.reqids_new(),
            closing: false
-         }}
+         })}
 
       {:error, reason} ->
         Native.close(handle)
@@ -39,6 +38,8 @@ defmodule Relatex.Admission do
   def handle_call(_request, _from, %{closing: true} = state) do
     {:reply, {:error, Error.from_native({:binding, "Relatex owner is closing"})}, state}
   end
+
+  def handle_call({:connect, opts}, _from, state), do: Sessions.connect(state, opts)
 
   def handle_call(:admission_stats, _from, state) do
     stats = %{max_in_flight: state.limit, in_flight: in_flight(state), rejected: state.rejected}
@@ -68,6 +69,8 @@ defmodule Relatex.Admission do
     end
   end
 
+  def handle_call(:checkout, from, state), do: legacy_submit(:checkout, from, state)
+
   def handle_call({:query, _, _} = operation, from, state),
     do: legacy_submit(operation, from, state)
 
@@ -78,6 +81,7 @@ defmodule Relatex.Admission do
     do: legacy_submit(operation, from, state)
 
   def handle_call(:stop, from, state) do
+    state = Sessions.stop(state)
     requests = :gen_server.send_request(state.executor, :stop, {:stop, from}, state.requests)
     {:noreply, %{state | requests: requests, closing: true}}
   end
@@ -103,6 +107,12 @@ defmodule Relatex.Admission do
     {:reply, {:error, error}, %{state | rejected: state.rejected + 1}}
   end
 
+  defp submit(:checkout, from, state) do
+    operation = {:admitted_checkout, from, self()}
+    requests = :gen_server.send_request(state.executor, operation, :scope, state.requests)
+    {:noreply, %{state | requests: requests}}
+  end
+
   defp submit(operation, from, state) do
     requests = :gen_server.send_request(state.executor, operation, from, state.requests)
     {:noreply, %{state | requests: requests}}
@@ -110,6 +120,7 @@ defmodule Relatex.Admission do
 
   @impl true
   def terminate(_reason, state) do
+    Sessions.stop(state)
     monitor = Process.monitor(state.executor)
 
     # Supervisor shutdown and GenServer.stop/1 can bypass our :stop call. Send
@@ -143,6 +154,7 @@ defmodule Relatex.Admission do
     end
   end
 
+  defp reply_to(:scope, :transaction_released), do: :ok
   defp reply_to(:shutdown, _reply), do: :ok
   defp reply_to({:stop, from}, reply), do: GenServer.reply(from, reply)
   defp reply_to(from, reply), do: GenServer.reply(from, reply)
@@ -152,6 +164,9 @@ defmodule Relatex.Admission do
       when is_map_key(reservations, ticket) do
     {:noreply, %{state | reservations: Map.delete(reservations, ticket)}}
   end
+
+  def handle_info({:EXIT, supervisor, reason}, %{sessions: supervisor} = state),
+    do: {:stop, {:session_supervisor_exit, reason}, state}
 
   def handle_info({:EXIT, executor, reason}, %{executor: executor} = state) do
     {:stop, {:executor_exit, reason}, state}
@@ -164,7 +179,7 @@ defmodule Relatex.Admission do
         {:stop, :normal, %{state | requests: requests}}
 
       {{:reply, reply}, from, requests} ->
-        GenServer.reply(from, reply)
+        reply_to(from, reply)
         {:noreply, %{state | requests: requests}}
 
       {{:error, {reason, _executor}}, _from, requests} ->

@@ -99,7 +99,9 @@ defmodule Relatex.DistributionTest do
           {:checkpoint, [name]},
           {:set_namespace, [legacy, "neo4j"]},
           {:set_statement_timeout, [name, 5_000]},
-          {:admission_stats, [legacy]}
+          {:admission_stats, [legacy]},
+          {:connect, [name, []]},
+          {:transaction, [legacy, fn _tx -> :unexpected end]}
         ] do
       assert {:error, %Relatex.Error{code: "Relatex.BindingError", retryable: false}} =
                :peer.call(client, Relatex, function, args)
@@ -111,6 +113,66 @@ defmodule Relatex.DistributionTest do
 
     assert {{:nodedown, ^absent}, _} =
              catch_exit(:peer.call(client, Relatex, :admission_stats, [{:missing, absent}]))
+  end
+
+  @tag timeout: 60_000
+  test "remote callback stays on the calling node and node loss rolls back its work" do
+    cookie = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+    {client, client_node} = start_peer!("tx_client", cookie)
+    {server, server_node} = start_peer!("tx_server", cookie)
+
+    {owner, _} =
+      :peer.call(server, Code, :eval_string, [
+        "{:ok, owner} = Relatex.start_link(); Process.unlink(owner); owner"
+      ])
+
+    {:ok, session} = :peer.call(client, Relatex, :connect, [owner])
+    assert node(session) == server_node
+
+    {committed, _} =
+      :peer.call(client, Code, :eval_string, [
+        """
+        Relatex.transaction(session, fn tx ->
+          {:ok, _} = Relatex.query(tx, "CREATE (:RemoteCommit)")
+          node()
+        end)
+        """,
+        [session: session]
+      ])
+
+    assert {:ok, ^client_node, "relate:" <> _} = committed
+
+    {:staged, _} =
+      :peer.call(client, Code, :eval_string, [
+        """
+        ready = self()
+        spawn(fn ->
+          Relatex.transaction(session, fn tx ->
+            {:ok, _} = Relatex.query(tx, "CREATE (:Abandoned)")
+            send(ready, :staged)
+            receive do
+              :finish -> :done
+            end
+          end)
+        end)
+        receive do
+          :staged -> :staged
+        after
+          5_000 -> raise "transaction did not start"
+        end
+        """,
+        [session: session]
+      ])
+
+    :ok = :peer.stop(client)
+
+    assert {:ok, %Result{rows: [[0]]}} =
+             :peer.call(server, Relatex, :query, [session, "MATCH (n:Abandoned) RETURN count(n)"])
+
+    assert {:ok, %Result{rows: [[1]]}} =
+             :peer.call(server, Relatex, :query, [owner, "MATCH (n:RemoteCommit) RETURN count(n)"])
+
+    assert :ok = :peer.call(server, Relatex, :stop, [owner])
   end
 
   defp start_peer!(role, cookie) do
@@ -136,7 +198,7 @@ defmodule Relatex.DistributionTest do
         ]
       })
 
-    on_exit(fn -> :peer.stop(control) end)
+    on_exit(fn -> if Process.alive?(control), do: :peer.stop(control) end)
     :ok = :peer.call(control, :code, :add_paths, [:code.get_path()])
     {:ok, _} = :peer.call(control, Application, :ensure_all_started, [:elixir])
     {control, node}

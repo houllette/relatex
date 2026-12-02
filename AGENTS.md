@@ -2,7 +2,7 @@
 
 ## Project overview
 
-Relatex embeds Relate in Elixir applications through the published C ABI v2. An OTP owner holds a database and serializes calls on its connection. Agent hosts can store observations and tool calls in a durable local graph and retrieve evidence in a fresh session. Native handles and borrowed memory stay inside the NIF.
+Relatex embeds Relate in Elixir applications through the published C ABI v2. An OTP owner holds the database and its default connection. Additional session processes own independent connections on that same live database. Each connection serializes its own work. Agent hosts can store observations and tool calls in a durable local graph and retrieve evidence in a fresh session. Native handles and borrowed memory stay inside the NIF.
 
 ## Commands
 

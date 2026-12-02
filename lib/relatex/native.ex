@@ -12,6 +12,7 @@ defmodule Relatex.Native do
     do: open(opts[:database], opts[:statement_timeout], opts[:read_only], opts[:namespace])
 
   def open(_uri, _timeout, _read_only, _namespace), do: :erlang.nif_error(:nif_not_loaded)
+  def connect(_database, _namespace, _timeout), do: :erlang.nif_error(:nif_not_loaded)
   def checkpoint(_handle), do: :erlang.nif_error(:nif_not_loaded)
   def set_namespace(_handle, _namespace), do: :erlang.nif_error(:nif_not_loaded)
   def set_statement_timeout(_handle, _timeout), do: :erlang.nif_error(:nif_not_loaded)

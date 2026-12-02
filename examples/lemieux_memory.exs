@@ -88,21 +88,38 @@ defmodule RelatexExample.Memory do
     # Persist the actual tool result and its provenance, even though the
     # model's final answer may only contain a paraphrase of the observation.
     with_database(graph, [], fn db ->
-      statement = """
-      CREATE (:AgentRun {id: $session})-[:CALLED]->
-        (:ToolCall {id: $call, name: $name, path: $path})-[:OBSERVED]->
-        (:Observation {evidence: $evidence})
-      """
+      {:ok, session} = Relatex.connect(db, max_in_flight: 1)
 
-      {:ok, %{bookmark: "relate:" <> _, stats: %{"nodes_created" => 3}}} =
-        Relatex.query(db, statement, %{
-          "session" => first.session_id,
-          "call" => read["call_id"],
-          "name" => read["name"],
-          "path" => source_path,
-          "evidence" => read["output"]
-        })
+      params = %{
+        "session" => first.session_id,
+        "call" => read["call_id"],
+        "name" => read["name"],
+        "path" => source_path,
+        "evidence" => read["output"]
+      }
 
+      {:ok, :recorded, "relate:" <> _} =
+        Relatex.transaction(session, fn tx ->
+          {:ok, %{rows: [[count]]}} =
+            Relatex.query(tx, "MATCH (c:ToolCall {id: $call}) RETURN count(c)", params)
+
+          if count > 0, do: Relatex.rollback(tx, :duplicate_call)
+
+          {:ok, %{stats: %{"nodes_created" => 3}}} =
+            Relatex.query(
+              tx,
+              """
+              CREATE (:AgentRun {id: $session})-[:CALLED]->
+                (:ToolCall {id: $call, name: $name, path: $path})-[:OBSERVED]->
+                (:Observation {evidence: $evidence})
+              """,
+              params
+            )
+
+          :recorded
+        end)
+
+      :ok = Relatex.stop(session)
       :ok = Relatex.checkpoint(db)
     end)
 

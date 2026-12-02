@@ -16,6 +16,10 @@ defmodule Relatex.Examples.Observations do
           ])
 
         %{"nodes_created" => 1, "relationships_created" => 1} = observed.stats
+        {:ok, worker} = Relatex.connect(writer)
+        {:ok, :reviewed, "relate:" <> _} = review(worker, "read-1")
+        {:error, :already_reviewed} = review(worker, "read-1")
+        :ok = Relatex.stop(worker)
         :ok = Relatex.checkpoint(writer)
         {:ok, %{max_in_flight: 8, in_flight: 0}} = Relatex.admission_stats(writer)
 
@@ -27,6 +31,7 @@ defmodule Relatex.Examples.Observations do
               reader,
               """
               MATCH (:ToolCall {id: $id})-[:OBSERVED]->(o:Observation)
+              WHERE o.reviewed = true
               RETURN o.note, o.day
               """,
               %{"id" => "read-1"}
@@ -40,6 +45,34 @@ defmodule Relatex.Examples.Observations do
     after
       File.rm_rf!(path)
     end
+  end
+
+  defp review(session, id) do
+    params = %{"id" => id}
+
+    Relatex.transaction(session, fn tx ->
+      {:ok, %{rows: [[reviewed]]}} =
+        Relatex.query(
+          tx,
+          """
+          MATCH (:ToolCall {id: $id})-[:OBSERVED]->(o:Observation) RETURN o.reviewed
+          """,
+          params
+        )
+
+      if reviewed == true, do: Relatex.rollback(tx, :already_reviewed)
+
+      {:ok, _} =
+        Relatex.query(
+          tx,
+          """
+          MATCH (:ToolCall {id: $id})-[:OBSERVED]->(o:Observation) SET o.reviewed = true
+          """,
+          params
+        )
+
+      :reviewed
+    end)
   end
 
   defp with_store(opts, fun) do
