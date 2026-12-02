@@ -151,8 +151,7 @@ static Term vector(Conversion *ctx, relate_value value) {
     long long dim = relate_value_vector_dim(value);
     const char *type = relate_value_vector_dtype(value);
     if (dim < 0 || !type) return refusal(ctx, "invalid vector");
-    int integer = !strcmp(type, "INTEGER8") || !strcmp(type, "INTEGER16") ||
-                  !strcmp(type, "INTEGER32") || !strcmp(type, "INTEGER");
+    int integer = rx_integer_vector_dtype(type);
     Term coords = enif_make_list(ctx->env, 0);
     for (long long i = dim; i > 0; --i) {
         Term coord;
@@ -238,5 +237,22 @@ Term rx_read_result(Conversion *ctx, relate_query_result result) {
         }
         rows = enif_make_list_cell(env, row, rows);
     }
-    return enif_make_tuple5(env, atom(env, "ok"), columns, rows, rx_text(env, ns), rx_text(env, type));
+    const char *stats = relate_result_stats(result), *notes = relate_result_notifications(result);
+    if (!stats || !notes) return decode_error(env, "missing statement statistics or notifications");
+    const char *bookmark = relate_result_bookmark(result), *plan = relate_result_plan_json(result);
+    Term keys[] = {
+        atom(env, "columns"), atom(env, "rows"), atom(env, "namespace"), atom(env, "query_type"),
+        atom(env, "stats"), atom(env, "notifications"), atom(env, "bookmark"), atom(env, "plan"),
+        atom(env, "elapsed_ms"), atom(env, "parse_ms"), atom(env, "plan_ms"), atom(env, "execute_ms")
+    };
+    Term values[] = {
+        columns, rows, rx_text(env, ns), rx_text(env, type), rx_text(env, stats), rx_text(env, notes),
+        bookmark ? rx_text(env, bookmark) : atom(env, "nil"), plan ? rx_text(env, plan) : atom(env, "nil"),
+        enif_make_double(env, relate_result_elapsed_ms(result)), enif_make_double(env, relate_result_parse_ms(result)),
+        enif_make_double(env, relate_result_plan_ms(result)), enif_make_double(env, relate_result_execute_ms(result))
+    };
+    Term fields;
+    if (!enif_make_map_from_arrays(env, keys, values, sizeof(keys) / sizeof(keys[0]), &fields))
+        return decode_error(env, "could not construct result metadata");
+    return tagged(env, "ok", fields);
 }

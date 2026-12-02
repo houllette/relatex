@@ -2,9 +2,11 @@
 
 /* A store's native lifetime can outlast its BEAM resource while a reaper
  * finishes disk I/O. References are held by the resource, the open-store
- * index, a pending cleanup, and an opener reclaiming an orphan. The runtime
- * lock protects these references and lists; each store's lock protects its
- * two Relate handles. Never wait for a store lock while holding the index. */
+ * index (roots) or parent's children list (sessions), a pending cleanup,
+ * and an opener reclaiming an orphan. The runtime lock protects references
+ * and lists. Each connection has its own lock. A root can wait for a child
+ * to finish, a child never takes its root's connection lock, and nobody
+ * waits for a connection lock while holding the runtime lock. */
 struct Runtime {
     ErlNifResourceType *type;
     ErlNifMutex *lock;
@@ -21,29 +23,54 @@ static void release(Store *store) {
     enif_mutex_unlock(rt->lock);
     if (remaining == 0) {
         enif_mutex_destroy(store->lock);
-        enif_free(store->uri);
+        Store *root = store->root;
+        if (store->uri) enif_free(store->uri);
         enif_free(store);
+        if (root) release(root);
     }
 }
 
-/* The caller holds store->lock and a reference. Keep the entry indexed
- * until close returns and Relate releases its filesystem lock. */
-relate_status rx_close_store(Store *store) {
-    relate_status cs = store->conn ? relate_disconnect(store->conn) : RELATE_OK;
-    relate_status ds = store->db ? relate_database_close(store->db) : RELATE_OK;
-    store->conn = NULL;
-    store->db = NULL;
+/* All entries stay indexed until native close has returned. In particular
+ * a replacement root opener can find a dying owner and wait for disk locks. */
+static void unregister_store(Store *store) {
     Runtime *rt = store->runtime;
     enif_mutex_lock(rt->lock);
     if (store->registered) {
-        Store **entry = &rt->active;
+        Store **entry = store->root ? &store->root->children : &rt->active;
         while (*entry != store) entry = &(*entry)->next_active;
         *entry = store->next_active;
         store->registered = 0;
-        --store->refs; /* the caller's reference still protects the store */
+        --store->refs; /* the caller holds a reference */
     }
     enif_mutex_unlock(rt->lock);
-    return cs == RELATE_OK && ds == RELATE_OK ? RELATE_OK : RELATE_ERROR;
+}
+
+/* The caller holds the connection lock and a reference. Setting closing
+ * under the index lock excludes later attachments. Existing children are
+ * pinned individually while waiting for their in-flight calls to finish. */
+relate_status rx_close_store(Store *store) {
+    Runtime *rt = store->runtime;
+    relate_status status = RELATE_OK;
+    enif_mutex_lock(rt->lock);
+    atomic_store(&store->closing, 1);
+    while (store->children) {
+        Store *child = store->children;
+        ++child->refs;
+        enif_mutex_unlock(rt->lock);
+        enif_mutex_lock(child->lock);
+        if (rx_close_store(child) != RELATE_OK) status = RELATE_ERROR;
+        enif_mutex_unlock(child->lock);
+        release(child);
+        enif_mutex_lock(rt->lock);
+    }
+    enif_mutex_unlock(rt->lock);
+
+    if (store->conn && relate_disconnect(store->conn) != RELATE_OK) status = RELATE_ERROR;
+    if (store->db && relate_database_close(store->db) != RELATE_OK) status = RELATE_ERROR;
+    store->conn = NULL;
+    store->db = NULL;
+    unregister_store(store);
+    return status;
 }
 
 static void retire(Store *store) {
@@ -68,7 +95,10 @@ void rx_retire_orphan(ErlNifEnv *env, const char *uri) {
                 (prior->queued || !enif_is_process_alive(env, &prior->owner))) break;
             prior = prior->next_active;
         }
-        if (prior) ++prior->refs;
+        if (prior) {
+            atomic_store(&prior->closing, 1);
+            ++prior->refs;
+        }
         enif_mutex_unlock(rt->lock);
         if (!prior) return;
         retire(prior);
@@ -82,6 +112,7 @@ static void abandon(Store *store) {
     enif_mutex_lock(rt->lock);
     if (store->registered && !store->queued) {
         store->queued = 1;
+        atomic_store(&store->closing, 1);
         ++store->refs;
         store->next_pending = rt->pending;
         rt->pending = store;
@@ -154,7 +185,7 @@ void rx_unload_handles(ErlNifEnv *env, void *data) {
     enif_free(rt);
 }
 
-Handle *rx_new_handle(ErlNifEnv *env, char *uri) {
+Handle *rx_new_handle(ErlNifEnv *env, char *uri, Store *root) {
     Runtime *rt = enif_priv_data(env);
     Handle *h = enif_alloc_resource(rt->type, sizeof(*h));
     if (!h) return NULL;
@@ -167,6 +198,13 @@ Handle *rx_new_handle(ErlNifEnv *env, char *uri) {
             store->runtime = rt;
             store->uri = uri;
             store->refs = 1;
+            atomic_init(&store->closing, 0);
+            if (root) {
+                enif_mutex_lock(rt->lock);
+                ++root->refs;
+                enif_mutex_unlock(rt->lock);
+                store->root = root;
+            }
             enif_self(env, &store->owner);
             h->store = store;
             return h;
@@ -182,8 +220,14 @@ int rx_monitor_handle(ErlNifEnv *env, Handle *h) {
     Store *store = h->store;
     Runtime *rt = store->runtime;
     enif_mutex_lock(rt->lock);
-    store->next_active = rt->active;
-    rt->active = store;
+    Store *root = store->root;
+    if (root && (!root->registered || atomic_load(&root->closing))) {
+        enif_mutex_unlock(rt->lock);
+        return 0;
+    }
+    Store **head = root ? &root->children : &rt->active;
+    store->next_active = *head;
+    *head = store;
     ++store->refs;
     store->registered = 1;
     enif_mutex_unlock(rt->lock);
@@ -191,21 +235,27 @@ int rx_monitor_handle(ErlNifEnv *env, Handle *h) {
     return enif_monitor_process(env, h, &store->owner, &monitor) == 0;
 }
 
-Store *rx_lock_store(Conversion *ctx, Term term) {
+Store *rx_get_store(Conversion *ctx, Term term) {
     Runtime *rt = enif_priv_data(ctx->env);
     Handle *h;
     if (!enif_get_resource(ctx->env, term, rt->type, (void **)&h)) {
         ctx->error = rx_binding_error(ctx->env, "invalid Relatex handle");
         return NULL;
     }
-    Store *store = h->store;
+    return h->store;
+}
+
+Store *rx_lock_store(Conversion *ctx, Term term) {
+    Store *store = rx_get_store(ctx, term);
+    if (!store) return NULL;
     /* The OTP owner serializes commands. Unexpected concurrent direct NIF
      * calls cannot consume the dirty pool waiting for the same connection. */
     if (enif_mutex_trylock(store->lock) != 0) {
         ctx->error = rx_binding_error(ctx->env, "Relatex handle is busy");
         return NULL;
     }
-    if (!store->conn) {
+    if (!store->conn || atomic_load(&store->closing) ||
+        (store->root && atomic_load(&store->root->closing))) {
         enif_mutex_unlock(store->lock);
         ctx->error = rx_binding_error(ctx->env, "Relatex handle is closed");
         return NULL;

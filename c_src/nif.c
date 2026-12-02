@@ -37,28 +37,40 @@ char *rx_copy_cstring(ErlNifEnv *env, Term term, size_t maximum) {
     return s;
 }
 
-static Term open_db(ErlNifEnv *env, int argc, const Term argv[]) {
-    (void)argc;
-    ErlNifUInt64 timeout;
-    if (!enif_get_uint64(env, argv[1], &timeout))
-        return rx_binding_error(env, "statement timeout must be an unsigned 64-bit integer");
-    char *uri = rx_copy_cstring(env, argv[0], SIZE_MAX);
-    if (!uri) return rx_binding_error(env, "database URI must be a binary without NUL");
-    rx_retire_orphan(env, uri);
-    Handle *handle = rx_new_handle(env, uri);
+static const char timeout_error[] = "statement timeout must be an unsigned 64-bit integer";
+static const char namespace_error[] = "namespace must be a binary without NUL";
+
+/* A session holds its own lock from publication in the root's child list
+ * through connect. Root close acquires that lock before freeing the shared
+ * database, so normal connections and checkpoints never need to serialize
+ * through the root's default connection. */
+static Term open_handle(ErlNifEnv *env, Store *root, char *uri, int read_only,
+                        Term namespace_term, ErlNifUInt64 timeout) {
+    char *name = NULL;
+    if (!enif_is_identical(namespace_term, atom(env, "nil"))) {
+        name = rx_copy_cstring(env, namespace_term, SIZE_MAX);
+        if (!name) {
+            if (uri) enif_free(uri);
+            return rx_binding_error(env, namespace_error);
+        }
+    }
+    if (uri) rx_retire_orphan(env, uri);
+    Handle *handle = rx_new_handle(env, uri, root);
     if (!handle) {
-        enif_free(uri);
-        return rx_binding_error(env, "could not allocate database handle");
+        if (uri) enif_free(uri);
+        if (name) enif_free(name);
+        return rx_binding_error(env, "could not allocate Relatex handle");
     }
     char *error = NULL;
     Store *store = handle->store;
     Term reply;
     enif_mutex_lock(store->lock);
     if (!rx_monitor_handle(env, handle)) {
-        reply = rx_binding_error(env, "could not monitor database owner");
+        reply = rx_binding_error(env, "Relatex database is closing or owner could not be monitored");
         rx_close_store(store);
-    } else if (relate_database_open(uri, &store->db, &error) != RELATE_OK ||
-        relate_connect_namespace(store->db, NULL, &store->conn, &error) != RELATE_OK ||
+    } else if ((!root && (read_only ? relate_database_open_read_only : relate_database_open)(
+            uri, &store->db, &error) != RELATE_OK) ||
+        relate_connect_namespace(rx_database(store), name, &store->conn, &error) != RELATE_OK ||
         relate_conn_set_statement_timeout(store->conn, timeout, &error) != RELATE_OK) {
         reply = rx_abi_error(env, &error);
         rx_close_store(store);
@@ -67,7 +79,32 @@ static Term open_db(ErlNifEnv *env, int argc, const Term argv[]) {
     }
     enif_mutex_unlock(store->lock);
     enif_release_resource(handle);
+    if (name) enif_free(name);
     return reply;
+}
+
+static Term open_db(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    ErlNifUInt64 timeout;
+    if (!enif_get_uint64(env, argv[1], &timeout))
+        return rx_binding_error(env, timeout_error);
+    int read_only = enif_is_identical(argv[2], atom(env, "true"));
+    if (!read_only && !enif_is_identical(argv[2], atom(env, "false")))
+        return rx_binding_error(env, "read_only must be true or false");
+    char *uri = rx_copy_cstring(env, argv[0], SIZE_MAX);
+    if (!uri) return rx_binding_error(env, "database URI must be a binary without NUL");
+    return open_handle(env, NULL, uri, read_only, argv[3], timeout);
+}
+
+static Term connect_session(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *root = rx_get_store(&ctx, argv[0]);
+    if (!root) return ctx.error;
+    if (root->root) return rx_binding_error(env, "sessions must be opened on a database owner");
+    ErlNifUInt64 timeout;
+    if (!enif_get_uint64(env, argv[2], &timeout)) return rx_binding_error(env, timeout_error);
+    return open_handle(env, root, NULL, 0, argv[1], timeout);
 }
 
 static Term query(ErlNifEnv *env, int argc, const Term argv[]) {
@@ -96,11 +133,55 @@ static Term query(ErlNifEnv *env, int argc, const Term argv[]) {
 static Term close_db(ErlNifEnv *env, int argc, const Term argv[]) {
     (void)argc;
     Conversion ctx = {.env = env};
-    Store *store = rx_lock_store(&ctx, argv[0]);
+    Store *store = rx_get_store(&ctx, argv[0]);
     if (!store) return ctx.error;
+    /* Close is idempotent, including a session revoked by its root. */
+    enif_mutex_lock(store->lock);
     relate_status status = rx_close_store(store);
     enif_mutex_unlock(store->lock);
     return status == RELATE_OK ? atom(env, "ok") : rx_binding_error(env, "failed to close Relate database");
+}
+
+static Term checkpoint(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    char *error = NULL;
+    relate_status status = relate_checkpoint(rx_database(store), &error);
+    enif_mutex_unlock(store->lock);
+    return status == RELATE_OK ? atom(env, "ok") : rx_abi_error(env, &error);
+}
+
+static Term set_namespace(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    char *name = rx_copy_cstring(env, argv[1], SIZE_MAX);
+    if (!name) {
+        enif_mutex_unlock(store->lock);
+        return rx_binding_error(env, namespace_error);
+    }
+    char *error = NULL;
+    relate_status status = relate_conn_set_namespace(store->conn, name, &error);
+    enif_free(name);
+    enif_mutex_unlock(store->lock);
+    return status == RELATE_OK ? atom(env, "ok") : rx_abi_error(env, &error);
+}
+
+static Term set_timeout(ErlNifEnv *env, int argc, const Term argv[]) {
+    (void)argc;
+    ErlNifUInt64 timeout;
+    if (!enif_get_uint64(env, argv[1], &timeout))
+        return rx_binding_error(env, timeout_error);
+    Conversion ctx = {.env = env};
+    Store *store = rx_lock_store(&ctx, argv[0]);
+    if (!store) return ctx.error;
+    char *error = NULL;
+    relate_status status = relate_conn_set_statement_timeout(store->conn, timeout, &error);
+    enif_mutex_unlock(store->lock);
+    return status == RELATE_OK ? atom(env, "ok") : rx_abi_error(env, &error);
 }
 
 static Term transaction_call(ErlNifEnv *env, Term term,
@@ -139,7 +220,11 @@ static Term commit_tx(ErlNifEnv *env, int argc, const Term argv[]) {
 }
 
 static ErlNifFunc functions[] = {
-    {"open", 2, open_db, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"open", 4, open_db, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"connect", 3, connect_session, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"checkpoint", 1, checkpoint, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"set_namespace", 2, set_namespace, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"set_statement_timeout", 2, set_timeout, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"close", 1, close_db, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"query", 3, query, ERL_NIF_DIRTY_JOB_CPU_BOUND},
     {"begin_tx", 1, begin_tx, ERL_NIF_DIRTY_JOB_IO_BOUND},

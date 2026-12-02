@@ -87,27 +87,46 @@ defmodule RelatexExample.Memory do
 
     # Persist the actual tool result and its provenance, even though the
     # model's final answer may only contain a paraphrase of the observation.
-    with_database(graph, fn db ->
-      statement = """
-      CREATE (:AgentRun {id: $session})-[:CALLED]->
-        (:ToolCall {id: $call, name: $name, path: $path})-[:OBSERVED]->
-        (:Observation {evidence: $evidence})
-      """
+    with_database(graph, [], fn db ->
+      {:ok, session} = Relatex.connect(db, max_in_flight: 1)
 
-      {:ok, _result} =
-        Relatex.query(db, statement, %{
-          "session" => first.session_id,
-          "call" => read["call_id"],
-          "name" => read["name"],
-          "path" => source_path,
-          "evidence" => read["output"]
-        })
+      params = %{
+        "session" => first.session_id,
+        "call" => read["call_id"],
+        "name" => read["name"],
+        "path" => source_path,
+        "evidence" => read["output"]
+      }
+
+      {:ok, :recorded, "relate:" <> _} =
+        Relatex.transaction(session, fn tx ->
+          {:ok, %{rows: [[count]]}} =
+            Relatex.query(tx, "MATCH (c:ToolCall {id: $call}) RETURN count(c)", params)
+
+          if count > 0, do: Relatex.rollback(tx, :duplicate_call)
+
+          {:ok, %{stats: %{"nodes_created" => 3}}} =
+            Relatex.query(
+              tx,
+              """
+              CREATE (:AgentRun {id: $session})-[:CALLED]->
+                (:ToolCall {id: $call, name: $name, path: $path})-[:OBSERVED]->
+                (:Observation {evidence: $evidence})
+              """,
+              params
+            )
+
+          :recorded
+        end)
+
+      :ok = Relatex.stop(session)
+      :ok = Relatex.checkpoint(db)
     end)
 
     # The first transcript and fixture are gone. This fresh agent only has
     # the lookup tool on the reopened graph and the first session's id.
     second =
-      with_database(graph, fn db ->
+      with_database(graph, [read_only: true], fn db ->
         ask(root, [%Recall{db: db}], """
         Call recall_observation for session #{first.session_id}.
         Report the specimen value from the returned evidence.
@@ -133,8 +152,8 @@ defmodule RelatexExample.Memory do
     IO.puts("Recalled #{token} via #{lookup["call_id"]} in fresh session #{second.session_id}")
   end
 
-  defp with_database(path, fun) do
-    {:ok, db} = Relatex.start_link(database: path)
+  defp with_database(path, opts, fun) do
+    {:ok, db} = Relatex.start_link([database: path] ++ opts)
 
     try do
       fun.(db)

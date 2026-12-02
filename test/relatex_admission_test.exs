@@ -42,12 +42,16 @@ defmodule Relatex.AdmissionTest do
                  outcome
       end)
 
+      assert {:ok, %{max_in_flight: 1, in_flight: 1, rejected: 24}} =
+               Relatex.admission_stats(__MODULE__.Busy)
+
       :sys.resume(executor)
       assert {:ok, [%Result{}], "relate:" <> _} = Task.await(running)
     after
       :sys.resume(executor)
     end
 
+    assert {:ok, %{max_in_flight: 1, in_flight: 0, rejected: 24}} = Relatex.admission_stats(db)
     assert {:ok, %Result{rows: [[1]]}} = Relatex.query(db, "MATCH (n:Accepted) RETURN count(n)")
     assert {:ok, %Result{rows: [[0]]}} = Relatex.query(db, "MATCH (n:Rejected) RETURN count(n)")
   end
@@ -97,6 +101,7 @@ defmodule Relatex.AdmissionTest do
       end)
 
     assert_receive :reserved, 5_000
+    assert {:ok, %{max_in_flight: 1, in_flight: 1, rejected: 0}} = Relatex.admission_stats(db)
     assert {:error, %Error{code: "Relatex.Overloaded"}} = Relatex.query(db, "RETURN 1")
     :erlang.trace(db, true, [:receive])
     send(caller, :exit)
@@ -123,6 +128,10 @@ defmodule Relatex.AdmissionTest do
       stop = Task.async(fn -> Relatex.stop(db) end)
       stop_pid = stop.pid
       assert_receive {:trace, ^db, :receive, {:"$gen_call", {^stop_pid, _}, :stop}}, 5_000
+
+      assert {:error, %Error{stage: "binding", message: "Relatex owner is closing"}} =
+               Relatex.admission_stats(db)
+
       :sys.resume(executor)
       assert :ok = Task.await(stop)
     after
@@ -191,6 +200,9 @@ defmodule Relatex.AdmissionTest do
     assert {:ok, %Result{}} = Relatex.query(name, "CREATE (:Kept)")
     assert {:ok, ^db, _ticket} = GenServer.call(name, :admit)
 
+    assert {:error, %Error{code: "Relatex.Overloaded"}} = Relatex.query(name, "RETURN 1")
+    assert {:ok, %{rejected: 1}} = Relatex.admission_stats(name)
+
     {:parent, supervisor} = Process.info(db, :parent)
     :erlang.trace(supervisor, true, [:procs])
     ref = Process.monitor(db)
@@ -202,6 +214,7 @@ defmodule Relatex.AdmissionTest do
     assert {:ok, %Result{rows: [[1]]}} =
              Relatex.query(replacement, "MATCH (n:Kept) RETURN count(n)")
 
+    assert {:ok, %{max_in_flight: 1, in_flight: 0, rejected: 0}} = Relatex.admission_stats(name)
     assert GenServer.whereis(name) == replacement
     assert {:ok, %Result{rows: [[1]]}} = Relatex.query(name, "RETURN 1")
   end
@@ -244,6 +257,10 @@ defmodule Relatex.AdmissionTest do
     end
 
     db = start_supervised!({Relatex, max_in_flight: :infinity})
+
+    assert Relatex.admission_stats(db) ==
+             {:ok, %{max_in_flight: :infinity, in_flight: :untracked, rejected: 0}}
+
     assert {:ok, %Result{rows: [[1]]}} = Relatex.query(db, "RETURN 1")
   end
 
